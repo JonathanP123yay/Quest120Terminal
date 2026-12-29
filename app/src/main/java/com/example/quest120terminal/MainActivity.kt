@@ -12,6 +12,7 @@ import com.tananaev.adblib.AdbBase64
 import com.tananaev.adblib.AdbConnection
 import com.tananaev.adblib.AdbCrypto
 import java.io.File
+import java.net.InetSocketAddress
 import java.net.Socket
 
 class MainActivity : AppCompatActivity() {
@@ -29,11 +30,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         statusText = TextView(this).apply {
-            text = "Applying 120 FPS..."
+            text = "Discovering ADB..."
             setTextColor(Color.WHITE)
             textSize = 24f
             gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            typeface = Typeface.create(
+                "sans-serif-medium",
+                Typeface.NORMAL
+            )
         }
 
         layout.addView(statusText)
@@ -45,50 +49,170 @@ class MainActivity : AppCompatActivity() {
     private fun apply120HzAutomatically() {
         Thread {
             try {
-                val base64 = AdbBase64 { data -> Base64.encodeToString(data, Base64.NO_WRAP) }
-                val privKey = File(filesDir, "adbkey")
-                val pubKey = File(filesDir, "adbkey.pub")
+                updateStatus("Discovering ADB port...", Color.WHITE)
 
-                val crypto = if (privKey.exists() && pubKey.exists()) {
-                    AdbCrypto.loadAdbKeyPair(base64, privKey, pubKey)
+                val port = discoverAdbPort()
+                    ?: throw Exception(
+                        "No active ADB TCP port found.\nEnable wireless ADB first."
+                    )
+
+                updateStatus(
+                    "ADB found on port $port\nConnecting...",
+                    Color.WHITE
+                )
+
+                val base64 = AdbBase64 { data ->
+                    Base64.encodeToString(data, Base64.NO_WRAP)
+                }
+
+                val privateKey = File(filesDir, "adbkey")
+                val publicKey = File(filesDir, "adbkey.pub")
+
+                val crypto = if (
+                    privateKey.exists() && publicKey.exists()
+                ) {
+                    AdbCrypto.loadAdbKeyPair(
+                        base64,
+                        privateKey,
+                        publicKey
+                    )
                 } else {
                     AdbCrypto.generateAdbKeyPair(base64).also {
-                        it.saveAdbKeyPair(privKey, pubKey)
+                        it.saveAdbKeyPair(privateKey, publicKey)
                     }
                 }
 
-                val socket = Socket("127.0.0.1", 5555)
+                val socket = Socket()
+
+                socket.connect(
+                    InetSocketAddress("127.0.0.1", port),
+                    3000
+                )
+
                 val connection = AdbConnection.create(socket, crypto)
                 connection.connect()
 
-                val stream = connection.open("shell:setprop debug.oculus.refreshRate 120 && getprop debug.oculus.refreshRate")
+                updateStatus(
+                    "Connected!\nApplying 120 Hz...",
+                    Color.WHITE
+                )
+
+                val stream = connection.open(
+                    "shell:setprop debug.oculus.refreshRate 120; " +
+                    "getprop debug.oculus.refreshRate"
+                )
+
                 val response = StringBuilder()
-                while (!stream.isClosed) {
-                    try {
-                        val bytes = stream.read()
-                        response.append(String(bytes))
-                    } catch (e: Exception) {
-                        break
+
+                try {
+                    val buffer = ByteArray(1024)
+
+                    while (!stream.isClosed) {
+                        val count = stream.read(buffer)
+
+                        if (count <= 0) break
+
+                        response.append(
+                            String(buffer, 0, count)
+                        )
                     }
+                } finally {
+                    stream.close()
+                    connection.close()
+                    socket.close()
                 }
 
-                stream.close()
-                connection.close()
-                socket.close()
+                val result = response.toString().trim()
 
-                val activeRate = response.toString().trim()
-                updateStatus("120 FPS Active (${activeRate}Hz)\n\nTap power button off & on to lock.", Color.parseColor("#00E676"))
+                if (result.contains("120")) {
+                    updateStatus(
+                        "120 Hz command verified!\n\n" +
+                        "ADB port: $port\n" +
+                        "Reported value: $result\n\n" +
+                        "The headset may still need a refresh-rate " +
+                        "setting change or restart.",
+                        Color.parseColor("#00E676")
+                    )
 
-                Thread.sleep(2000)
-                runOnUiThread { finishAndRemoveTask() }
+                    Thread.sleep(4000)
+
+                    runOnUiThread {
+                        finishAndRemoveTask()
+                    }
+                } else {
+                    throw Exception(
+                        "The command returned an unexpected result: $result"
+                    )
+                }
 
             } catch (e: Exception) {
                 updateStatus(
-                    "Connection Failed\n\nEnable TCP/IP 5555 via WebADB first.\n(${e.message})",
+                    "Could not apply 120 Hz\n\n${e.message}",
                     Color.parseColor("#FF5252")
                 )
             }
         }.start()
+    }
+
+    private fun discoverAdbPort(): Int? {
+        val properties = listOf(
+            "service.adb.tcp.port",
+            "persist.adb.tcp.port",
+            "service.adb.listen_addrs"
+        )
+
+        val ports = mutableSetOf<Int>()
+
+        for (property in properties) {
+            try {
+                val process = Runtime.getRuntime().exec(
+                    arrayOf("getprop", property)
+                )
+
+                val value = process.inputStream
+                    .bufferedReader()
+                    .use { it.readText().trim() }
+
+                process.waitFor()
+
+                Regex("\\d+")
+                    .findAll(value)
+                    .forEach {
+                        val port = it.value.toIntOrNull()
+
+                        if (port != null && port in 1..65535) {
+                            ports.add(port)
+                        }
+                    }
+            } catch (_: Exception) {
+                // Continue checking other properties.
+            }
+        }
+
+        // Try the conventional ADB TCP port as a fallback.
+        ports.add(5555)
+
+        for (port in ports) {
+            if (isPortOpen(port)) {
+                return port
+            }
+        }
+
+        return null
+    }
+
+    private fun isPortOpen(port: Int): Boolean {
+        return try {
+            Socket().use { socket ->
+                socket.connect(
+                    InetSocketAddress("127.0.0.1", port),
+                    1000
+                )
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun updateStatus(message: String, color: Int) {
