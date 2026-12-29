@@ -1,3 +1,4 @@
+
 package com.example.quest120terminal
 
 import android.graphics.Color
@@ -12,6 +13,7 @@ import com.tananaev.adblib.AdbBase64
 import com.tananaev.adblib.AdbConnection
 import com.tananaev.adblib.AdbCrypto
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 
@@ -105,19 +107,24 @@ class MainActivity : AppCompatActivity() {
                 val response = StringBuilder()
 
                 try {
-                    val buffer = ByteArray(1024)
-
-                    while (!stream.isClosed) {
-                        val count = stream.read(buffer)
-
-                        if (count <= 0) break
+                    while (true) {
+                        val data = try {
+                            stream.read()
+                        } catch (_: IOException) {
+                            // The remote shell closed the stream.
+                            break
+                        }
 
                         response.append(
-                            String(buffer, 0, count)
+                            String(data, Charsets.UTF_8)
                         )
                     }
                 } finally {
-                    stream.close()
+                    try {
+                        stream.close()
+                    } catch (_: Exception) {
+                    }
+
                     connection.close()
                     socket.close()
                 }
@@ -189,7 +196,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Try the conventional ADB TCP port as a fallback.
         ports.add(5555)
 
         for (port in ports) {
